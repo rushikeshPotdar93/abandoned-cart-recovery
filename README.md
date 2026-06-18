@@ -1,7 +1,6 @@
 # Abandoned Cart Recovery System — Solution Design
 
 **Author:** Rushikesh Potdar
-**Role / Round:** Staff Engineer — Backend (Case Study)
 **Status:** Draft for review
 
 ---
