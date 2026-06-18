@@ -4,10 +4,6 @@
 **Role / Round:** Staff Engineer — Backend (Case Study)
 **Status:** Draft for review
 
-> **Note on diagrams:** This document uses [Mermaid](https://mermaid.js.org/) diagrams.
-> They render automatically on **GitHub** and **GitLab**. In VS Code / Cursor or IntelliJ,
-> enable a Mermaid markdown-preview plugin to view them locally.
-
 ---
 
 ## 1. Executive Summary
