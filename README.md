@@ -514,3 +514,70 @@ Tests live under `src/test/java/...` mirroring the package layout. The end-to-en
 scenario — feed events, fast-forward the clock, and assert which steps fire or are suppressed
 (full journey, late detection, purchase mid-journey, resumed activity, opt-out, proactive
 cancellation).
+
+---
+
+## 16. Metrics Instrumentation & Observability
+
+§4 defines *which* metrics matter. This section defines *how* they are produced and observed, and
+how the business metrics (not just system health) are made first-class. Principle: **business
+guardrails are instrumented as deliberately as latency/error metrics — never inferred from them.**
+
+### 16.1 Emission seam (where signals come from)
+
+Every stage emits a structured event/metric at a single, well-defined point, so instrumentation is
+not scattered through business logic:
+
+| Stage | Emission point | Signals produced |
+|-------|----------------|------------------|
+| Detection | `AbandonmentDetector.detect()` | `cart_abandoned_total`, detection latency (`detectedAt − abandonedAt`) |
+| Scheduling | `NotificationScheduler.schedule()` | `jobs_scheduled_total{step}` |
+| Dispatch | `Dispatcher.dispatchDue()` → `DispatchReport` | `notifications_fired_total`, `notifications_canceled_total{reason}`, `publish_failed_total` |
+
+`DispatchReport(fired, canceled, failed)` is the natural metrics source: its three lists map 1:1 to
+delivery success, guardrail suppression (by reason), and operational error rate. The dispatcher
+would wrap each outcome in a counter increment plus a structured log line.
+
+### 16.2 Outcome → metric-tier mapping
+
+| Pipeline outcome | Metric (tier from §4) |
+|------------------|------------------------|
+| `fired` + channel ack | Delivery success rate (success) |
+| `canceled{reason=OPTED_OUT}` | Opt-out suppression (feeds guardrail unsubscribe view) |
+| `canceled{reason=PURCHASED / RESUMED_ACTIVITY}` | % canceled after scheduling → **tune X** (operational) |
+| `canceled{reason=CART_EMPTY / STATE_UNAVAILABLE}` | Data-quality / safety-bias signal (operational) |
+| `failed` | Worker error rate, retry/DLQ depth (operational) |
+
+### 16.3 Attribution & the incremental metric
+
+The headline metric (incremental recovery rate) needs explicit plumbing, not just a definition:
+
+- **Exposure log** at dispatch — append `(cart_id, journey_id, step, variant_id, exposed_at,
+  holdout_flag)`. This is the join key for attribution and the source of truth for "who was actually
+  notified vs. held out."
+- **Holdout** — a deterministic % of eligible abandoned carts are bucketed to *no notification*;
+  they are still logged as exposed-to-holdout so the denominator is correct.
+- **Attribution window** — a purchase counts as recovered if it occurs within a defined window
+  (e.g. 24–72h, configurable) after the *first* exposure for that cart/journey; de-duplicated per
+  cart so one recovery is never double-counted.
+- **Incremental recovery rate** is then computed offline: `recovery_rate(notified) −
+  recovery_rate(holdout)` over the same eligible population and window.
+
+### 16.4 Tracing & correlation
+
+A correlation id minted at detection (and the `idempotency_key`) propagate through
+schedule → dispatch → channel, so a single journey/notification can be traced end-to-end across the
+asynchronous hops, and logs/metrics can be sliced by `cart_id` / `journey_id` / `step` / `variant_id`.
+
+### 16.5 SLOs & alerting (thresholds, not just dashboards)
+
+| Signal | Type | Example alert condition |
+|--------|------|-------------------------|
+| Incremental recovery rate | Business | Sustained ≤ 0 (system not creating value) → review |
+| Unsubscribe / spam-complaint rate | Guardrail | Above baseline + threshold → auto-throttle / hold campaign |
+| Time-to-first-notification | Success/SLO | p95 beyond latency budget |
+| Queue lag / DLQ depth / publish-failure rate | Operational | Rising trend or threshold breach → scale workers / drain DLQ |
+| % canceled after scheduling | Operational | Out-of-band value → re-tune X |
+
+> Guardrail breaches act, not just alert: a spike in unsubscribe/spam can trip the same suppression
+> path (frequency-cap / hold) the dispatcher already consults, keeping the system **customer-first**.
