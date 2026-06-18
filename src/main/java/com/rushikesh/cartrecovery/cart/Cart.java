@@ -76,6 +76,11 @@ public final class Cart {
         }
     }
 
+    /** Snapshot of the fields needed for trigger-time suppression decisions. */
+    public CartState state() {
+        return new CartState(cartId, purchased, isEmpty(), lastActivityAt);
+    }
+
     public CartSummary summary() {
         int totalQuantity = items.values().stream().mapToInt(CartItem::quantity).sum();
         long totalAmount = items.values().stream().mapToLong(CartItem::lineTotalCents).sum();

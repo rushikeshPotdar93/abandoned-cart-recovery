@@ -425,3 +425,92 @@ FakeClock             // fast-forward time for verification
 - Frequency experimentation via the frequency-decider hook.
 - Cross-device journey unification.
 - Expanded reusable scheduling platform for other delayed-job use cases.
+
+---
+
+## 15. Code Context & Structure
+
+This section maps the design above to the actual implementation. The code exercise scope (§13) is
+implemented in **plain Java 21 + JUnit 5** — no frameworks — so the focus stays on design. It covers
+**detection + scheduling + a fake-clock verifier**; there is **no real provider send**.
+
+### 15.1 Build & run
+
+| Task | Make target | Maven equivalent |
+|------|-------------|------------------|
+| Run the test suite | `make test` | `mvn test` |
+| Clean build + tests | `make ci` | `mvn -B clean test` |
+| Compile only | `make compile` | `mvn compile` |
+| List all targets | `make help` | — |
+
+Requirements: JDK 21+ and Maven 3.9+. Everything is verified via the test suite (the verifier in
+§15.5 is the closest thing to a "demo").
+
+### 15.2 Package layout
+
+Each package is a single responsibility; dependencies point inward (business logic never depends on
+infrastructure details).
+
+```
+com.rushikesh.cartrecovery
+├── time            Clock abstraction + FakeClock (single source of "now")
+├── cart            Cart aggregate, CartEvent (sealed), CartItem/CartSummary,
+│                   CartState + InMemoryCartRepository (Cart Service stand-in)
+├── detection       AbandonmentDetector, AbandonmentPolicy, CartAbandoned
+├── scheduling      NotificationScheduler, NotificationJob, JobStore/InMemoryJobStore,
+│                   JourneyConfig, IdempotencyKey, JobStatus
+├── suppression     SuppressionEngine + rules/ (purchased, empty, resumed, opt-out)
+├── experiment      Variant + VariantResolver (resolved at trigger time)
+├── personalization Personalizer -> RenderedMessage
+├── channel         NotificationChannel (Strategy) + Email/Sms/Push mocks
+├── dispatch        Dispatcher (the "JobRunner") + DispatchReport
+├── pipeline        RecoveryPipeline (wires everything; the verifier entry point)
+└── common          Preconditions (shared validation)
+```
+
+### 15.3 Skeleton (§13) → implementation mapping
+
+| Design skeleton | Implemented as |
+|-----------------|----------------|
+| `Cart`, `CartEvent` | `cart.Cart`, `cart.CartEvent` (sealed: `ItemAdded/Updated/Removed`, `CheckoutStarted`, `PurchaseCompleted`) |
+| `AbandonmentDetector` | `detection.AbandonmentDetector` (+ `AbandonmentPolicy`, emits `CartAbandoned`) |
+| `NotificationJob` | `scheduling.NotificationJob` (+ `IdempotencyKey`, `JobStatus`) |
+| `NotificationScheduler` | `scheduling.NotificationScheduler` (+ `JourneyConfig`) |
+| `JobStore` | `scheduling.JobStore` / `InMemoryJobStore` (time-bucketed) |
+| `JobRunner` | `dispatch.Dispatcher` (+ `suppression`, `experiment`, `personalization`) |
+| `NotificationChannel` | `channel.NotificationChannel` + `Email/Sms/PushChannel` mocks |
+| `FakeClock` | `time.FakeClock` |
+
+### 15.4 Code flow
+
+1. **Ingest** — `RecoveryPipeline.feed(CartEvent)` applies each event to both the Cart Service
+   stand-in (`InMemoryCartRepository`) and the `AbandonmentDetector`.
+2. **Detect** — `AbandonmentDetector.detect()` finds carts that *have items, are not purchased, and
+   have been inactive ≥ X*, emitting `CartAbandoned` with `abandonedAt = lastActivityAt`.
+3. **Schedule** — `NotificationScheduler.schedule()` writes one `NotificationJob` per journey step at
+   `fireAt = abandonedAt + offset`, keyed by `IdempotencyKey (cartId, journeyId, step)`.
+4. **Dispatch** — `Dispatcher.dispatchDue()` pulls due jobs from the time-bucketed `JobStore`, does a
+   strong cart-state read, runs the `SuppressionEngine`, resolves the `Variant` and renders content,
+   publishes via the channel `Strategy`, and marks the job **FIRED only after a successful publish**
+   (publish failure leaves it `SCHEDULED` for retry).
+
+### 15.5 Where the invariants live
+
+| Invariant (from this doc) | Enforced in |
+|---------------------------|-------------|
+| `fire_at = abandoned_at + offset` (no compounded delay) | `NotificationScheduler.schedule` + `CartAbandoned.abandonedAt` |
+| Debounce (coalesce rapid edits) | `Cart` monotonic `lastActivityAt` |
+| Idempotency / no replay | `IdempotencyKey` + `JobStore.save` no-op on existing key |
+| Time-indexed, no scans | `InMemoryJobStore` fire-time bucket index |
+| Variant flipped without rescheduling | `VariantResolver` invoked at dispatch, not stored on the job |
+| FIRED only after publish success | `Dispatcher.dispatchDue` |
+| Cancellation (delete + trigger-time check) | `JobStore.deleteFutureJobs` + `SuppressionEngine` |
+| Deterministic time | `Clock` / `FakeClock` injected throughout |
+
+### 15.6 Tests
+
+Tests live under `src/test/java/...` mirroring the package layout. The end-to-end
+`pipeline.RecoveryPipelineVerifierTest` is the **fake-clock verifier**: each test reads as a
+scenario — feed events, fast-forward the clock, and assert which steps fire or are suppressed
+(full journey, late detection, purchase mid-journey, resumed activity, opt-out, proactive
+cancellation).
