@@ -225,7 +225,7 @@ sequenceDiagram
     participant E as Experimentation
     participant S as Scheduler
     B->>E: CartAbandoned
-    E->>S: assignment (offsets T1,T2,T3; variant ids)
+    E->>S: assignment (offsets T1,T2,T3 - variant ids)
     Note over S: Account for detection delay!<br/>fire_at = abandoned_at + offset (not detected_at + offset)
     S->>S: persist Job(step1@T1), Job(step2@T2), Job(step3@T3)
 ```
